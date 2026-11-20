@@ -30,9 +30,14 @@
 一个 tag 只对应一次真实发布。调试、试错一律用 `build/` 下的临时文件名，
 不要为每次尝试递增版本号——2026-11-20 当天曾一路编到 1.0.12，纯属返工噪声。
 
-## 当前生产状态（2026-11-20 17:30）
+## 当前生产状态（2026-11-21 05:44 UTC+8）
 
-- 部署：`loomy-v1.0.9.so`（本仓库 `release/1.0.9` 分支，tag v1.0.9）
-- CPA 配置：`plugins.configs.loomy.stream-mode: buffered`、`routing.retry.request-retry: 1`
-- 回滚基线：`$HOME/cliproxy/plugin-backups/baseline-v1.0.8/`（v1.0.8 的 .so + 当时的 config.yaml）
+- 部署：`loomy-v1.0.10.so`（本仓库 main `9ec5faf`，**tag 尚未打**）
+- CPA 配置：`plugins.configs.loomy.stream-mode: buffered`（**本次刻意不改**）、`routing.retry.request-retry: 1`
+- 回滚基线：`$HOME/cliproxy/plugin-backups/release-20261120214426/`（v1.0.9 的 .so + 当时的 config.yaml）
+- 时间上限：插件 `maxStreamDuration` 30 分钟 + `streamIdleTimeout` 3 分钟空闲守卫；客户端 DSH
+  `streamIdleTimeoutMs` 同步抬到 `1800000`。buffered 下整轮收完才回字节，客户端上限小于插件上限
+  就会先于插件报错——两者必须一起看
+- 暂不改 live 的理由：live 走 `host.stream.emit` + `stream_id` 实时转发，2026-11-19/20 期间 `lm` 路由
+  在这条路径上出现过「stream=true 长时间零字节、客户端转圈」。一次只动一个变量，先验超时再验 live
 - 已知上游特性：`loomyad.xunfei.cn` 同一模型响应耗时 2～90 秒波动，偶发 429/503；HTTP/2 常挂死，故强制 1.1

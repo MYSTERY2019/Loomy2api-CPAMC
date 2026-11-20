@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.0.10 - 2026-11-21
+
+### Reliability
+- **A slow turn no longer dies at 8 minutes.** `maxStreamDuration` bounds one whole
+  upstream turn, and at the gateway's measured 25–40 tok/s an answer of 12k–19k
+  output tokens needs more than the old 480s. The cap therefore arrived mid-answer
+  as `context deadline exceeded` (502) on exactly the turns that were working. The
+  ceiling is now 30 minutes.
+- **Liveness is a separate check again.** `streamIdleTimeout` (3 minutes) aborts a
+  read that stops delivering bytes, in both the live and the buffered path, so the
+  generous ceiling cannot hand a hung socket a 30-minute slot. That hang was the
+  reason the ceiling was cut to 8 minutes in v1.0.9.
+- Non-stream turns now share the streaming bound. The separate 300s client timeout
+  made a non-stream call stricter than a streaming one while the context was already
+  the real limit; both now rely on the context plus the idle watch.
+- The first-event stall reports its real 150s instead of the stale 60s.
+
 ## v1.0.8 - 2026-11-20
 
 ### Reliability

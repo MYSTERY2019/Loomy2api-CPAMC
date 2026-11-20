@@ -10,16 +10,26 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 )
 
-const maxStreamDuration = 8 * time.Minute
+// maxStreamDuration is the ceiling for one whole upstream turn, not a liveness
+// check. Measured gateway speed is 25-40 tok/s, so a long answer or a long
+// reasoning pass needs 12k-19k output tokens - well past 8 minutes. Cutting the
+// turn there turned a slow success into a 502 (context deadline exceeded).
+const maxStreamDuration = 30 * time.Minute
 
 // firstEventTimeout bounds the wait for the first SSE event in the live-stream
 // path, so a stalled upstream fails fast instead of hanging for maxStreamDuration.
 const firstEventTimeout = 150 * time.Second
+
+// streamIdleTimeout aborts a read that stops delivering bytes. Without it the only
+// thing standing between a hung socket and a slow answer would be maxStreamDuration,
+// which is why that ceiling had to stay short.
+const streamIdleTimeout = 3 * time.Minute
 
 type execRequest struct {
 	AuthID       string
@@ -143,10 +153,9 @@ func handleExecute(body []byte, stream bool) []byte {
 		upReq.Header.Set(purposeHeader, purposeVision)
 	}
 
-	client := httpClient(300 * time.Second)
-	if stream {
-		client = httpClient(0) // overall lifetime bounded by ctx instead
-	}
+	// Both modes are bounded by ctx (maxStreamDuration) plus idleWatch, so a client
+	// timeout here could only ever be the smaller, wrong bound.
+	client := httpClient(0)
 	resp, err := client.Do(upReq)
 	if err != nil {
 		cancel()
@@ -190,7 +199,8 @@ func handleExecute(body []byte, stream bool) []byte {
 	if stream && isSSE && req.StreamID != "" && currentConfig().StreamMode == "live" {
 		// Peek the first event synchronously so business errors still map to a
 		// proper HTTP status (and CPA cooldown) before we commit to streaming.
-		reader := bufio.NewReaderSize(resp.Body, 64*1024)
+		idle := newIdleWatch(streamIdleTimeout, func() { resp.Body.Close() })
+		reader := bufio.NewReaderSize(progressReader{r: resp.Body, w: idle}, 64*1024)
 		type sseRead struct {
 			data []byte
 			err  error
@@ -203,12 +213,14 @@ func handleExecute(body []byte, stream bool) []byte {
 		case r := <-firstCh:
 			first, errFirst = r.data, r.err
 		case <-time.After(firstEventTimeout):
+			idle.stop()
 			resp.Body.Close()
 			cancel()
 			finish(502, "upstream first event timeout")
-			return errorEnvelope("upstream_error", "upstream stream stalled: no event within 60s", 502)
+			return errorEnvelope("upstream_error", "upstream stream stalled: no event within "+firstEventTimeout.String(), 502)
 		}
 		if errFirst != nil && len(first) == 0 {
+			idle.stop()
 			resp.Body.Close()
 			cancel()
 			finish(502, "empty upstream stream: "+errFirst.Error())
@@ -218,6 +230,7 @@ func handleExecute(body []byte, stream bool) []byte {
 			if isRiskRejection(0, code, desc) {
 				noteRisk(rec.Account, code+" "+desc)
 			}
+			idle.stop()
 			resp.Body.Close()
 			cancel()
 			finish(businessStatus(code, desc), code+" "+desc)
@@ -227,7 +240,7 @@ func handleExecute(body []byte, stream bool) []byte {
 		goSafe("stream-pump", func() {
 			defer cancel()
 			defer resp.Body.Close()
-			status, errMsg := pumpStream(req.StreamID, first, reader, rec)
+			status, errMsg := pumpStream(req.StreamID, first, reader, rec, idle)
 			finish(status, errMsg)
 		})
 		return okEnvelope(map[string]any{"headers": map[string][]string{"content-type": {"text/event-stream"}}})
@@ -235,10 +248,16 @@ func handleExecute(body []byte, stream bool) []byte {
 
 	defer cancel()
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	idle := newIdleWatch(streamIdleTimeout, func() { resp.Body.Close() })
+	defer idle.stop()
+	raw, err := io.ReadAll(io.LimitReader(progressReader{r: resp.Body, w: idle}, 32<<20))
 	if err != nil {
-		finish(502, err.Error())
-		return errorEnvelope("read_error", err.Error(), 502)
+		msg := err.Error()
+		if idle.fired() {
+			msg = "upstream read stalled: no bytes within " + streamIdleTimeout.String()
+		}
+		finish(502, msg)
+		return errorEnvelope("read_error", msg, 502)
 	}
 	rec.TTFB = time.Since(started).Milliseconds()
 	if code, desc := appErr(firstJSON(raw)); code != "" {
@@ -284,7 +303,8 @@ func sendTagged(client *http.Client, ctx context.Context, body []byte, tmpl *htt
 }
 
 // pumpStream forwards SSE events to the host one by one.
-func pumpStream(streamID string, first []byte, reader *bufio.Reader, rec *reqRecord) (int, string) {
+func pumpStream(streamID string, first []byte, reader *bufio.Reader, rec *reqRecord, idle *idleWatch) (int, string) {
+	defer idle.stop()
 	emit := func(ev []byte) error {
 		_, err := callHost("host.stream.emit", map[string]any{"stream_id": streamID, "payload": ev})
 		return err
@@ -325,11 +345,56 @@ func pumpStream(streamID string, first []byte, reader *bufio.Reader, rec *reqRec
 				closeStream("", 0)
 				return 200, ""
 			}
+			if idle.fired() {
+				msg := "upstream stream idle: no bytes within " + streamIdleTimeout.String()
+				closeStream(msg, 502)
+				return 502, msg
+			}
 			closeStream(err.Error(), 502)
 			return 502, "stream interrupted: " + err.Error()
 		}
 		ev = next
 	}
+}
+
+// idleWatch aborts an upstream read once it stops delivering bytes. It is what
+// keeps maxStreamDuration free to be generous: a dead socket still dies in
+// streamIdleTimeout, and only a turn that keeps producing tokens may use the
+// whole ceiling.
+type idleWatch struct {
+	timer *time.Timer
+	d     time.Duration
+	hit   atomic.Bool
+}
+
+func newIdleWatch(d time.Duration, abort func()) *idleWatch {
+	w := &idleWatch{d: d}
+	w.timer = time.AfterFunc(d, func() {
+		w.hit.Store(true)
+		abort()
+	})
+	return w
+}
+
+func (w *idleWatch) touch() { w.timer.Reset(w.d) }
+func (w *idleWatch) stop()  { w.timer.Stop() }
+func (w *idleWatch) fired() bool {
+	return w.hit.Load()
+}
+
+// progressReader refreshes an idleWatch whenever the upstream actually hands over
+// bytes, so waiting is measured against evidence of life rather than the clock.
+type progressReader struct {
+	r io.Reader
+	w *idleWatch
+}
+
+func (p progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.w.touch()
+	}
+	return n, err
 }
 
 // readSSEEvent reads one "\n\n"-terminated event (tolerating \r\n) and returns

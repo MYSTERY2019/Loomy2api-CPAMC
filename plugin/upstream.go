@@ -150,6 +150,7 @@ type catalogCache struct {
 	retryAt    time.Time
 	staleUntil time.Time
 	err        error
+	refreshing bool
 }
 
 func accountCatalogCache(session string) *catalogCache {
@@ -407,6 +408,24 @@ func fetchGatewayModels(session string, force bool) (models []gatewayModel, resu
 		}
 	}()
 	if !force && len(e.models) > 0 && time.Since(e.at) < catalogueFreshFor {
+		return e.models, nil
+	}
+	// Stale-while-revalidate: an expired but verified catalogue still answers this
+	// turn at once, and the refresh runs beside it. Refreshing inline put a
+	// gateway round trip (up to 20s when the gateway is slow) in front of one
+	// chat turn every 30 minutes per account.
+	if !force && len(e.models) > 0 {
+		if !e.refreshing {
+			e.refreshing = true
+			goSafe("catalog-refresh", func() {
+				defer func() {
+					e.mu.Lock()
+					e.refreshing = false
+					e.mu.Unlock()
+				}()
+				_, _ = fetchGatewayModels(session, true)
+			})
+		}
 		return e.models, nil
 	}
 

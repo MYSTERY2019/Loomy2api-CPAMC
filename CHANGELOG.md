@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.0.11 - 2026-12-10
+
+Measured on production (requests.jsonl, 2026-11-23 to 12-07): median prompt ~290k
+tokens, median first-token wait 22.7s; failures were mostly TLS handshake timeouts
+(23), header waits cut at 150s (19) and the gateway's own "模型服务当前繁忙" 429 (31).
+
+### Latency
+- **TLS handshake back to 5s, with an automatic redial.** The 20s set in 1.0.9
+  contradicted its own comment. A failed dial or handshake is now retried up to twice
+  in the plugin (nothing was written, so nothing was billed); detection uses
+  `httptrace.GotConn`, so a dropped handshake that surfaces as a bare `EOF` counts too.
+- **One shared transport.** Every client used its own connection pool, so a warm
+  connection opened by a catalogue call could not serve a chat turn.
+- **Catalogue refresh no longer blocks a turn.** An expired (30 min) but verified
+  catalogue answers at once and refreshes in the background.
+
+### Reliability
+- **Header wait scales with the prompt:** 150s under 256 KiB, 210s under 1 MiB,
+  300s above. The first-event wait follows. Pair with CPA
+  `requests.streaming.send-keepalive-before-ft` so clients stay connected.
+- **Gateway overload is retried once** after 2s on the same account. If it is still
+  busy the caller gets 429 with a 10s cooldown instead of 60s: the overload is shared
+  by every account.
+- **Context overflow is a 400.** It previously fell through to 502 (or to 429 when the
+  text contained "limit"), so CPA rotated or cooled healthy accounts for it.
+- **Catalogue outage falls back to other accounts' verified catalogues** instead of a
+  local 502 "无法确认当前账号支持的模型".
+
 ## v1.0.10 - 2026-11-21
 
 ### Reliability

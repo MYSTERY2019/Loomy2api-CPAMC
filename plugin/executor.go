@@ -108,15 +108,17 @@ func handleExecute(body []byte, stream bool) []byte {
 			return errorEnvelope("model_catalog_unavailable", "cannot verify selected account model catalogue", 502)
 		}
 	}
-	supported, vision := false, false
-	for _, m := range models {
-		if m.ID == rec.Model && !strings.EqualFold(m.Type, "image") {
-			supported = true
-			// The catalogue's vision flag is a claim, not a measurement: when the
-			// gateway has already dropped an image for this model, stop trusting it.
-			vision = m.Capabilities.Vision && !visionDegraded(m.ID)
-			break
+	requestedModel := rec.Model
+	resolved, supported := resolveChatModel(requestedModel, models)
+	vision := false
+	if supported {
+		if resolved.ID != requestedModel {
+			noteAlias(requestedModel, resolved.ID)
+			rec.Model = resolved.ID
 		}
+		// The catalogue's vision flag is a claim, not a measurement: when the
+		// gateway has already dropped an image for this model, stop trusting it.
+		vision = resolved.Capabilities.Vision && !visionDegraded(resolved.ID)
 	}
 	if !supported {
 		rec.Local = true
@@ -131,6 +133,9 @@ func handleExecute(body []byte, stream bool) []byte {
 	}
 
 	chatBody := applyDefaultEffort(stripModelPrefix(normalizeChatPayload(req.Payload, vision)))
+	if rec.Model != requestedModel {
+		chatBody = setPayloadModel(chatBody, rec.Model)
+	}
 	// An operator pin beats the automatic fallback: some backends only ever accept
 	// the tag form, and spending a refused request first is wasteful.
 	if prefersImageTag(rec.Model) {

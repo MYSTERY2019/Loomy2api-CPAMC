@@ -2,6 +2,8 @@
 
 ## v1.0.11 - 2026-12-10
 
+- 模型别名：上游把 DeepSeek-V4.1-Flash 改名为 deepseek-v4.1-flash-1017 后，旧名不再本地 404（会连带冷却账号），自动转到新 id；也会在 /v1/models 里继续列出旧名。规则：精确 id → 大小写不同 → 去掉版本尾号（如 -1017）后唯一匹配；有歧义时不转。
+
 Measured on production (requests.jsonl, 2026-11-23 to 12-07): median prompt ~290k
 tokens, median first-token wait 22.7s; failures were mostly TLS handshake timeouts
 (23), header waits cut at 150s (19) and the gateway's own "模型服务当前繁忙" 429 (31).

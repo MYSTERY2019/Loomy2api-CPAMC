@@ -166,6 +166,7 @@ func handleExecute(body []byte, stream bool) []byte {
 	if imageRequest {
 		upReq.Header.Set(purposeHeader, purposeVision)
 	}
+	setConversationHeaders(upReq, req.Headers, req.Payload, imageRequest)
 
 	// Both modes are bounded by ctx (maxStreamDuration) plus idleWatch, so a client
 	// timeout here could only ever be the smaller, wrong bound.

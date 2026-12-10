@@ -27,7 +27,7 @@ import (
 // by the vendor at any time; when every login fails with a signature error,
 // update these from a fresh client build.
 const (
-	loomyVersion       = "0.9.39"
+	loomyVersion       = "2.0.0"
 	defaultAccountBase = "https://account.xfinfr.com"
 
 	appID      = "GM3LOOMY"

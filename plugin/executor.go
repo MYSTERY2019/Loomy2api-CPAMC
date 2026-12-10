@@ -96,18 +96,29 @@ func handleExecute(body []byte, stream bool) []byte {
 			finish(upstream.status, "模型目录鉴权或上游限制")
 			return upstreamHTTPError(upstream.status, []byte("model catalogue authentication or upstream limit"))
 		}
-		finish(502, "无法确认当前账号支持的模型")
-		return errorEnvelope("model_catalog_unavailable", "cannot verify selected account model catalogue", 502)
-	}
-	supported, vision := false, false
-	for _, m := range models {
-		if m.ID == rec.Model && !strings.EqualFold(m.Type, "image") {
-			supported = true
-			// The catalogue's vision flag is a claim, not a measurement: when the
-			// gateway has already dropped an image for this model, stop trusting it.
-			vision = m.Capabilities.Vision && !visionDegraded(m.ID)
-			break
+		// The gateway was unreachable (no auth or business answer): another
+		// account's verified catalogue is a better guide than refusing outright,
+		// and the chat call itself will still reject an unsupported model.
+		if union := cachedModelUnion(); !errors.As(catalogErr, &upstream) && len(union) > 0 {
+			logEvent("warn", "models", "本账号模型目录暂不可达，按其他账号已验证的目录放行", truncate(catalogErr.Error(), 300))
+			models = union
+			rec.Local = false
+		} else {
+			finish(502, "无法确认当前账号支持的模型")
+			return errorEnvelope("model_catalog_unavailable", "cannot verify selected account model catalogue", 502)
 		}
+	}
+	requestedModel := rec.Model
+	resolved, supported := resolveChatModel(requestedModel, models)
+	vision := false
+	if supported {
+		if resolved.ID != requestedModel {
+			noteAlias(requestedModel, resolved.ID)
+			rec.Model = resolved.ID
+		}
+		// The catalogue's vision flag is a claim, not a measurement: when the
+		// gateway has already dropped an image for this model, stop trusting it.
+		vision = resolved.Capabilities.Vision && !visionDegraded(resolved.ID)
 	}
 	if !supported {
 		rec.Local = true
@@ -122,6 +133,9 @@ func handleExecute(body []byte, stream bool) []byte {
 	}
 
 	chatBody := applyDefaultEffort(stripModelPrefix(normalizeChatPayload(req.Payload, vision)))
+	if rec.Model != requestedModel {
+		chatBody = setPayloadModel(chatBody, rec.Model)
+	}
 	// An operator pin beats the automatic fallback: some backends only ever accept
 	// the tag form, and spending a refused request first is wasteful.
 	if prefersImageTag(rec.Model) {
@@ -152,17 +166,20 @@ func handleExecute(body []byte, stream bool) []byte {
 	if imageRequest {
 		upReq.Header.Set(purposeHeader, purposeVision)
 	}
+	setConversationHeaders(upReq, req.Headers, req.Payload, imageRequest)
 
 	// Both modes are bounded by ctx (maxStreamDuration) plus idleWatch, so a client
 	// timeout here could only ever be the smaller, wrong bound.
 	client := httpClient(0)
-	resp, err := client.Do(upReq)
+	headerWait := headerWaitFor(len(payload))
+	resp, err := doWithHeaderWait(client, upReq, cancel, headerWait)
 	if err != nil {
 		cancel()
 		finish(502, err.Error())
 		return errorEnvelope("upstream_error", err.Error(), 502)
 	}
 
+	busyRetried := false
 	for attempt := 0; ; attempt++ {
 		if resp.StatusCode < 400 {
 			break
@@ -171,13 +188,28 @@ func handleExecute(body []byte, stream bool) []byte {
 		// image-shape refusal can be recognised reliably.
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
+		// "模型服务当前繁忙" is the gateway shedding load, answered in well under a
+		// second and before any work: one short wait usually clears it, where
+		// handing it to CPA would cool a healthy account for a minute.
+		if !busyRetried && upstreamBusy(resp.StatusCode, msg) {
+			busyRetried = true
+			select {
+			case <-ctx.Done():
+			case <-time.After(busyRetryDelay):
+				if retried, sendErr := sendTagged(client, ctx, cancel, headerWait, payload, upReq); sendErr == nil {
+					resp = retried
+					logEvent("info", "chat", rec.Model+" 上游繁忙，等待后重发一次", "")
+					continue
+				}
+			}
+		}
 		// First-party backends reject the native image part with an opaque 400 while
 		// accepting the same bytes as an <image_base64> tag. Retry once (a second
 		// billed request, hence only on a real refusal) before handing the caller an
 		// error it cannot act on.
 		if attempt == 0 && currentConfig().ImageTagRetry && imageFormatRefusal(resp.StatusCode, msg) {
 			if tagged, ok := rewriteImagesToTags(chatBody); ok {
-				if retried, sendErr := sendTagged(client, ctx, tagged, upReq); sendErr == nil {
+				if retried, sendErr := sendTagged(client, ctx, cancel, headerWait, tagged, upReq); sendErr == nil {
 					chatBody = tagged
 					resp = retried
 					logEvent("info", "vision", rec.Model+" 原生图片形态被上游拒绝，已按 <image_base64> 标记重发一次", "")
@@ -187,6 +219,9 @@ func handleExecute(body []byte, stream bool) []byte {
 		}
 		cancel()
 		env := upstreamHTTPError(resp.StatusCode, msg)
+		if upstreamBusy(resp.StatusCode, msg) {
+			env = busyError(resp.StatusCode, msg)
+		}
 		code, _ := appErr(msg)
 		if isRiskRejection(resp.StatusCode, code, string(msg)) {
 			noteRisk(rec.Account, string(msg))
@@ -206,18 +241,22 @@ func handleExecute(body []byte, stream bool) []byte {
 			err  error
 		}
 		firstCh := make(chan sseRead, 1)
+		firstWait := firstEventTimeout
+		if headerWait > firstWait {
+			firstWait = headerWait
+		}
 		go func() { d, e := readSSEEvent(reader); firstCh <- sseRead{d, e} }()
 		var first []byte
 		var errFirst error
 		select {
 		case r := <-firstCh:
 			first, errFirst = r.data, r.err
-		case <-time.After(firstEventTimeout):
+		case <-time.After(firstWait):
 			idle.stop()
 			resp.Body.Close()
 			cancel()
 			finish(502, "upstream first event timeout")
-			return errorEnvelope("upstream_error", "upstream stream stalled: no event within "+firstEventTimeout.String(), 502)
+			return errorEnvelope("upstream_error", "upstream stream stalled: no event within "+firstWait.String(), 502)
 		}
 		if errFirst != nil && len(first) == 0 {
 			idle.stop()
@@ -293,13 +332,25 @@ func handleExecute(body []byte, stream bool) []byte {
 
 // sendTagged repeats the request with the <image_base64> form of the same body,
 // reusing the headers of the original request (the session token lives there).
-func sendTagged(client *http.Client, ctx context.Context, body []byte, tmpl *http.Request) (*http.Response, error) {
+func sendTagged(client *http.Client, ctx context.Context, cancel context.CancelFunc, wait time.Duration, body []byte, tmpl *http.Request) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateway(chatPath), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header = tmpl.Header.Clone()
-	return client.Do(req)
+	return doWithHeaderWait(client, req, cancel, wait)
+}
+
+// busyError hands a still-busy gateway back to CPA with a short cooldown: the
+// overload is shared by every account, so parking this one for a minute only
+// shrinks the pool.
+func busyError(status int, msg []byte) []byte {
+	text := strings.TrimSpace(string(msg))
+	if code, desc := appErr(msg); code != "" {
+		text = code + " " + desc
+	}
+	raw, _ := json.Marshal(envelope{OK: false, Error: &envelopeError{Code: "upstream_busy", Message: text, HTTPStatus: status, RetryAfterSeconds: 10}})
+	return raw
 }
 
 // pumpStream forwards SSE events to the host one by one.
@@ -504,6 +555,9 @@ func upstreamHTTPError(status int, msg []byte) []byte {
 func businessStatus(code, desc string) int {
 	if isAuthCode(code) {
 		return http.StatusUnauthorized
+	}
+	if isContextTooLong(desc) {
+		return http.StatusBadRequest
 	}
 	if strings.Contains(desc, "积分") || strings.Contains(desc, "余额") || strings.Contains(desc, "额度") ||
 		strings.Contains(desc, "频繁") || strings.Contains(strings.ToLower(desc), "limit") {

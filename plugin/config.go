@@ -143,6 +143,10 @@ func parseConfig(raw []byte) {
 			c.CloseIdleConnections()
 		}
 		clientCache = map[time.Duration]*http.Client{}
+		if sharedTransport != nil {
+			sharedTransport.CloseIdleConnections()
+			sharedTransport = nil
+		}
 		clientMu.Unlock()
 	}
 }
@@ -205,17 +209,39 @@ func httpClient(timeout time.Duration) *http.Client {
 	if c, ok := clientCache[timeout]; ok {
 		return c
 	}
+	// Every client shares one transport: a separate pool per timeout meant a warm
+	// gateway connection held by the catalogue client could not serve a chat turn,
+	// so the turn paid a fresh TLS handshake - the step that fails most often here.
+	if sharedTransport == nil {
+		sharedTransport = newGatewayTransport()
+	}
+	c := &http.Client{
+		Timeout:       timeout,
+		Transport:     hostGuard{base: preWriteRetry{base: sharedTransport, attempts: preWriteRetries}},
+		CheckRedirect: safeRedirect,
+	}
+	clientCache[timeout] = c
+	return c
+}
+
+// sharedTransport is guarded by clientMu and rebuilt when the proxy changes.
+var sharedTransport *http.Transport
+
+func newGatewayTransport() *http.Transport {
 	transport := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     90 * time.Second,
 		// The gateway's TLS handshake fails intermittently (~2% of requests, in
-		// bursts). 15s here meant a burst of three accounts stalled a turn for 45s
-		// before CPA reached a healthy one; 5s bounds that at 15s and is still far
-		// above the normal handshake time (0.5s from this host).
-		TLSHandshakeTimeout:   20 * time.Second,
-		ResponseHeaderTimeout: 150 * time.Second,
+		// bursts; 23 of ~370 turns in the two weeks to 2026-12-07, each stalling
+		// 20s). A healthy handshake takes ~0.5s from the VPS, so 5s is generous,
+		// and preWriteRetry redials immediately instead of failing the turn.
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
+		// No transport-wide header deadline: a chat turn's wait depends on its
+		// prompt size (see headerWaitFor), and every other caller is bounded by its
+		// http.Client timeout.
+		ResponseHeaderTimeout: 0,
 		// The gateway answers HTTP/2 ALPN but never sends a response on it (measured
 		// 2026-11-20: h2 5/5 hung for 35s, h1.1 4/5 answered in <1s), so stay on
 		// HTTP/1.1 and disable h2 upgrade entirely.
@@ -227,7 +253,5 @@ func httpClient(timeout time.Duration) *http.Client {
 			transport.Proxy = http.ProxyURL(parsed)
 		}
 	}
-	c := &http.Client{Timeout: timeout, Transport: hostGuard{base: transport}, CheckRedirect: safeRedirect}
-	clientCache[timeout] = c
-	return c
+	return transport
 }

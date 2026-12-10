@@ -351,6 +351,7 @@ func handleModelsForAuth(body []byte) []byte {
 	for _, m := range models {
 		out = append(out, catalogModelEntry(m))
 	}
+	out = append(out, aliasEntries(models)...)
 	return okEnvelope(map[string]any{"Provider": providerKey, "Models": out})
 }
 

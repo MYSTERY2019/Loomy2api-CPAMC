@@ -29,11 +29,17 @@ type pluginConfig struct {
 	ImageTagModels []string
 	// ImageTagRetry enables that automatic fallback (default on).
 	ImageTagRetry bool
+	// HedgeDelay: a text chat turn with no answer after this long is also sent on
+	// another account (see hedge.go). 0 disables racing; failover still applies.
+	HedgeDelay time.Duration
+	// HedgeMax caps how many extra accounts one turn may use. 0 = never leave
+	// the account CPA picked.
+	HedgeMax int
 }
 
 var (
 	cfgMu sync.RWMutex
-	cfg   = pluginConfig{BaseURL: defaultBase, AccountURL: defaultAccountBase, StreamMode: "live", RetentionDays: 30}
+	cfg   = pluginConfig{BaseURL: defaultBase, AccountURL: defaultAccountBase, StreamMode: "live", RetentionDays: 30, HedgeDelay: defaultHedgeDelay, HedgeMax: defaultHedgeMax}
 
 	clientMu    sync.Mutex
 	clientCache = map[time.Duration]*http.Client{}
@@ -50,7 +56,7 @@ func gateway(path string) string { return currentConfig().BaseURL + path }
 // parseConfig reads the flat "key: value" lines CPA hands to plugin.register.
 // The host may also send JSON; both are accepted.
 func parseConfig(raw []byte) {
-	next := pluginConfig{BaseURL: defaultBase, StreamMode: "live", RetentionDays: 30, ImageTagRetry: true}
+	next := pluginConfig{BaseURL: defaultBase, StreamMode: "live", RetentionDays: 30, ImageTagRetry: true, HedgeDelay: defaultHedgeDelay, HedgeMax: defaultHedgeMax}
 	set := func(key, val string) {
 		val = strings.Trim(strings.TrimSpace(val), `"'`)
 		switch strings.ReplaceAll(strings.TrimSpace(key), "_", "-") {
@@ -87,6 +93,14 @@ func parseConfig(raw []byte) {
 				if m := strings.ToLower(strings.Trim(strings.TrimSpace(part), `"`)); m != "" {
 					next.ImageTagModels = append(next.ImageTagModels, strings.TrimPrefix(m, "group/"))
 				}
+			}
+		case "hedge-delay-seconds", "hedge-delay":
+			if n, err := strconv.Atoi(strings.TrimSuffix(val, "s")); err == nil && n >= 0 && n <= 600 {
+				next.HedgeDelay = time.Duration(n) * time.Second
+			}
+		case "hedge-max":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 && n <= 5 {
+				next.HedgeMax = n
 			}
 		case "image-tag-retry":
 			switch strings.ToLower(val) {

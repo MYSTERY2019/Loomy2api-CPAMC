@@ -67,9 +67,10 @@ func handleExecute(body []byte, stream bool) []byte {
 		Status:  200,
 	}
 	started := time.Now()
+	guardSession := auth.Session // the account that actually answered (hedging may move it)
 	finish := func(status int, errMsg string) {
 		if status == 200 {
-			markGuardStale(auth.Session)
+			markGuardStale(guardSession)
 		}
 		rec.Status = status
 		rec.Error = truncate(errMsg, 300)
@@ -167,6 +168,77 @@ func handleExecute(body []byte, stream bool) []byte {
 		upReq.Header.Set(purposeHeader, purposeVision)
 	}
 	setConversationHeaders(upReq, req.Headers, req.Payload, imageRequest)
+
+	// Text turns go through the hedged dispatcher (hedge.go). Image turns keep the
+	// single-account path below: their tag-form retry is tied to one account.
+	if hc := currentConfig(); !imageRequest && hc.HedgeMax > 0 {
+		cancel() // upReq is only a header template from here on
+		headerWait := headerWaitFor(len(payload))
+		firstWait := firstEventTimeout
+		if headerWait > firstWait {
+			firstWait = headerWait
+		}
+		live := stream && req.StreamID != "" && hc.StreamMode == "live"
+		onLoser := func(a *attemptResult) {
+			r := reqRecord{TS: a.sentAt.UnixMilli(), Account: maskPhone(a.acct.phone), AuthID: a.acct.authID, Model: rec.Model, Stream: stream, MS: time.Since(a.sentAt).Milliseconds()}
+			switch {
+			case a.ok() || errors.Is(a.err, context.Canceled):
+				r.Status, r.Error = 499, "抢跑落选，已取消"
+			case a.err != nil:
+				r.Status, r.Error = 502, truncate(a.err.Error(), 300)
+			case a.bizCode != "":
+				r.Status, r.Error = businessStatus(a.bizCode, a.bizDesc), truncate(a.bizCode+" "+a.bizDesc, 300)
+			default:
+				r.Status, r.Error = a.status, truncate(string(a.msg), 300)
+			}
+			recordRequest(r)
+		}
+		primary := hedgeAcct{session: auth.Session, phone: auth.Phone, authID: req.AuthID}
+		win, fail := raceChat(primary, hedgePlan{
+			tmpl: upReq, payload: payload, model: rec.Model,
+			headerWait: headerWait, peek: live, firstWait: firstWait,
+			delay: hc.HedgeDelay, maxExtra: hc.HedgeMax,
+		}, onLoser)
+		if win == nil {
+			rec.Account, rec.AuthID = maskPhone(fail.acct.phone), fail.acct.authID
+			switch {
+			case fail.err != nil:
+				finish(502, fail.err.Error())
+				return errorEnvelope("upstream_error", fail.err.Error(), 502)
+			case fail.bizCode != "":
+				if isRiskRejection(0, fail.bizCode, fail.bizDesc) {
+					noteRisk(rec.Account, fail.bizCode+" "+fail.bizDesc)
+				}
+				finish(businessStatus(fail.bizCode, fail.bizDesc), fail.bizCode+" "+fail.bizDesc)
+				return businessError(fail.bizCode, fail.bizDesc)
+			}
+			env := upstreamHTTPError(fail.status, fail.msg)
+			if upstreamBusy(fail.status, fail.msg) {
+				env = busyError(fail.status, fail.msg)
+			}
+			if code, _ := appErr(fail.msg); isRiskRejection(fail.status, code, string(fail.msg)) {
+				noteRisk(rec.Account, string(fail.msg))
+			}
+			finish(fail.status, string(fail.msg))
+			return env
+		}
+		if win.acct.session != auth.Session {
+			guardSession = win.acct.session
+			rec.Account, rec.AuthID = maskPhone(win.acct.phone), win.acct.authID
+			logEvent("info", "chat", fmt.Sprintf("%s 由 %s 接手作答（%.0fs 出首字）", rec.Model, rec.Account, time.Since(started).Seconds()), "")
+		}
+		if win.reader != nil {
+			rec.TTFB = time.Since(started).Milliseconds()
+			goSafe("stream-pump", func() {
+				defer win.cancel()
+				defer win.resp.Body.Close()
+				status, errMsg := pumpStream(req.StreamID, win.first, win.reader, rec, win.idle)
+				finish(status, errMsg)
+			})
+			return okEnvelope(map[string]any{"headers": map[string][]string{"content-type": {"text/event-stream"}}})
+		}
+		return bufferedReply(win.resp, win.cancel, rec, stream, finish)
+	}
 
 	// Both modes are bounded by ctx (maxStreamDuration) plus idleWatch, so a client
 	// timeout here could only ever be the smaller, wrong bound.
@@ -285,6 +357,13 @@ func handleExecute(body []byte, stream bool) []byte {
 		return okEnvelope(map[string]any{"headers": map[string][]string{"content-type": {"text/event-stream"}}})
 	}
 
+	return bufferedReply(resp, cancel, rec, stream, finish)
+}
+
+// bufferedReply reads a whole upstream reply (JSON, or SSE when live streaming
+// is off or unavailable) and hands it to the host in one envelope.
+func bufferedReply(resp *http.Response, cancel context.CancelFunc, rec *reqRecord, stream bool, finish func(int, string)) []byte {
+	started := time.UnixMilli(rec.TS)
 	defer cancel()
 	defer resp.Body.Close()
 	idle := newIdleWatch(streamIdleTimeout, func() { resp.Body.Close() })

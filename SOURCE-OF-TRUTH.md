@@ -2,7 +2,8 @@
 
 ## 唯一源码树
 
-    /home/ubuntu/loomy-build-vision    ← 只在这里改、只在这里编
+    GitHub MYSTERY2019/Loomy2api-CPAMC main    ← v1.0.12 起源码与发版的唯一真值；六平台产物由 GitHub Actions release.yml 构建
+    /home/ubuntu/loomy-build-vision    ← 旧的本机编译树（历史）；部署机只做备份、替换 .so、重启验证
     /home/ubuntu/loomy-verify.deprecated-20261120  ← 已废弃，不要再改、不要再部署
 
 ## 为什么立这条
@@ -30,14 +31,12 @@
 一个 tag 只对应一次真实发布。调试、试错一律用 `build/` 下的临时文件名，
 不要为每次尝试递增版本号——2026-11-20 当天曾一路编到 1.0.12，纯属返工噪声。
 
-## 当前生产状态（2026-11-21 05:44 UTC+8）
+## 当前生产状态（2026-12-23 18:25 UTC+8）
 
-- 部署：`loomy-v1.0.10.so`（本仓库 main `9ec5faf`，**tag 尚未打**）
-- CPA 配置：`plugins.configs.loomy.stream-mode: buffered`（**本次刻意不改**）、`routing.retry.request-retry: 1`
-- 回滚基线：`$HOME/cliproxy/plugin-backups/release-20261120214426/`（v1.0.9 的 .so + 当时的 config.yaml）
-- 时间上限：插件 `maxStreamDuration` 30 分钟 + `streamIdleTimeout` 3 分钟空闲守卫；客户端 DSH
-  `streamIdleTimeoutMs` 同步抬到 `1800000`。buffered 下整轮收完才回字节，客户端上限小于插件上限
-  就会先于插件报错——两者必须一起看
-- 暂不改 live 的理由：live 走 `host.stream.emit` + `stream_id` 实时转发，2026-11-19/20 期间 `lm` 路由
-  在这条路径上出现过「stream=true 长时间零字节、客户端转圈」。一次只动一个变量，先验超时再验 live
-- 已知上游特性：`loomyad.xunfei.cn` 同一模型响应耗时 2～90 秒波动，偶发 429/503；HTTP/2 常挂死，故强制 1.1
+- 部署：`loomy-v1.0.12.so`（tag `v1.0.12`，commit `a010f8e`，GitHub Release `loomy_1.0.12_linux_arm64.zip` 的 `loomy.so`，sha256 `74ef66d2ed3c…`）
+- 部署时间：2026-12-23 18:23:55 CST，`sudo systemctl restart cliproxy`；加载自 `.shadow/cliproxy-plugin-loomy-74ef66d2….so`
+- CPA 配置：`plugins.configs.loomy.stream-mode: live`、`enabled: true`、`routing.retry.request-retry: 0`、`requests.streaming.send-keepalive-before-ft: true`、`routing.session-affinity: true`
+- 回滚基线：`$HOME/cliproxy/plugin-backups/release-20261223102355/`（`loomy-v1.0.11.so` + 当时的 config.yaml）
+- v1.0.12 行为默认值：`hedge-max: 0`（默认关闭跨账号对冲/抢跑，可显式 `hedge-max: 1..5` 开启）；繁忙 429/503 同账号退避 5 秒重试 1 次，`Retry-After: 60`；模型级 503 `no_provider_error` 不换号；对话头带 `X-Loomy-Client: loomy-desktop/2.0.0` / `X-Loomy-Kernel: pi/1.4.0`
+- 时间上限：插件 `maxStreamDuration` 30 分钟 + `streamIdleTimeout` 3 分钟空闲守卫；客户端 DSH `streamIdleTimeoutMs: 1800000`
+- 已知上游特性：`loomyad.xunfei.cn` 同一模型响应耗时 2～90 秒波动；2026-12-23 实测上游集群 `iflytek-spark-loomy-2` 繁忙时对大上下文（~12 万 token）全账号 3~6 秒回 429「模型服务当前繁忙」，缓存命中 99.7% 的大请求首字仍要 20~64 秒；HTTP/2 常挂死，故强制 1.1

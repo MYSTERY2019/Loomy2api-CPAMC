@@ -29,6 +29,9 @@ func TestConversationHeadersStableAcrossTurns(t *testing.T) {
 	if a.Get("X-Loomy-Request-Purpose") != "chat.message" || a.Get("InvokeOrigin") != "user" {
 		t.Fatalf("purpose/origin missing: %v", a)
 	}
+	if a.Get("X-Loomy-Client") != "loomy-desktop/2.0.0" || a.Get("X-Loomy-Kernel") != "pi/1.4.0" {
+		t.Fatalf("client identity headers missing: %v", a)
+	}
 	if !strings.HasPrefix(a.Get("ChatId"), "chat-") || len(a.Get("ChatId")) != 41 {
 		t.Fatalf("bad ChatId %q", a.Get("ChatId"))
 	}

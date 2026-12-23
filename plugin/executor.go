@@ -420,15 +420,16 @@ func sendTagged(client *http.Client, ctx context.Context, cancel context.CancelF
 	return doWithHeaderWait(client, req, cancel, wait)
 }
 
-// busyError hands a still-busy gateway back to CPA with a short cooldown: the
-// overload is shared by every account, so parking this one for a minute only
-// shrinks the pool.
+// busyError hands a still-busy gateway back to CPA with a 60s cooldown. The
+// overload is cluster-wide (all accounts 429 together), so a long-enough pause
+// on the credential keeps the next request from immediately retrying into the
+// same saturated backend.
 func busyError(status int, msg []byte) []byte {
 	text := strings.TrimSpace(string(msg))
 	if code, desc := appErr(msg); code != "" {
 		text = code + " " + desc
 	}
-	raw, _ := json.Marshal(envelope{OK: false, Error: &envelopeError{Code: "upstream_busy", Message: text, HTTPStatus: status, RetryAfterSeconds: 10}})
+	raw, _ := json.Marshal(envelope{OK: false, Error: &envelopeError{Code: "upstream_busy", Message: text, HTTPStatus: status, RetryAfterSeconds: 60}})
 	return raw
 }
 

@@ -30,10 +30,11 @@ type pluginConfig struct {
 	// ImageTagRetry enables that automatic fallback (default on).
 	ImageTagRetry bool
 	// HedgeDelay: a text chat turn with no answer after this long is also sent on
-	// another account (see hedge.go). 0 disables racing; failover still applies.
+	// another account when HedgeMax > 0 (see hedge.go). 0 disables racing.
 	HedgeDelay time.Duration
-	// HedgeMax caps how many extra accounts one turn may use. 0 = never leave
-	// the account CPA picked.
+	// HedgeMax caps how many extra accounts one turn may use. Default 0: never
+	// leave the account CPA picked (cluster-wide busy 429 made cross-account
+	// hedging counterproductive). Set 1..5 to opt in.
 	HedgeMax int
 }
 

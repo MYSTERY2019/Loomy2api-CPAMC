@@ -25,16 +25,30 @@ import (
 // So instead of waiting out one account, a chat turn that has produced nothing
 // after hedgeDelay is also sent on another healthy account, and whichever
 // answers first is used; the others are cancelled. A transport failure, a
-// timeout, a busy gateway or an account-level refusal moves the turn to the next
-// account at once instead of handing a 502 back to CPA.
+// timeout or an account-level refusal moves the turn to the next account
+// instead of handing a 502 back to CPA.
 //
-// Never hedged: risk-control rejections (spreading them would get more accounts
-// flagged) and request-shaped errors such as 400 (every account would refuse the
-// same body).
+// Never hedged, and never failed over:
+//   - the gateway's "模型服务当前繁忙" 429/503. Measured on 2026-12-23: a
+//     ~120k-token prompt got that answer from iflytek-spark-loomy-2 on all four
+//     accounts within 3-6s, while small prompts passed, and a large turn that
+//     did get a slot still took 20-64s to first token. It is cluster-wide
+//     admission backpressure, not an account problem, so another account gets
+//     the same refusal. The turn is retried once on the same account after
+//     busyRetryDelay and then handed back as a 429 with a 60s cooldown.
+//   - model-level 503 "该模型服务暂时不可用" (no_provider_error): the same
+//     model fails on every account, so moving the turn cannot help either.
+//   - risk-control rejections (spreading them would get more accounts flagged)
+//     and request-shaped errors such as 400 (every account would refuse the
+//     same body).
+//
+// Default off (defaultHedgeMax = 0): CPA's own rotation already moves a failed
+// turn to another credential, and the parallel race only multiplied load while
+// the gateway was saturated. Opt in with hedge-max / hedge-delay-seconds.
 
 const (
 	defaultHedgeDelay = 60 * time.Second
-	defaultHedgeMax   = 2
+	defaultHedgeMax   = 0
 	hedgeCandidateTTL = 20 * time.Second
 )
 
@@ -96,6 +110,12 @@ func (a *attemptResult) failureText() string {
 func (a *attemptResult) retryElsewhere() bool {
 	if a.err != nil {
 		return true
+	}
+	// Cluster-wide backpressure and a model-level outage answer every account
+	// the same way; sending the same large payload to another credential only
+	// adds load to the already saturated backend.
+	if a.busy() || modelUnavailable(a.status, a.msg) {
+		return false
 	}
 	if a.bizCode != "" {
 		if isRiskRejection(0, a.bizCode, a.bizDesc) || isContextTooLong(a.bizDesc) {
@@ -295,7 +315,11 @@ func raceChat(primary hedgeAcct, p hedgePlan, onLoser func(*attemptResult)) (win
 		inFlight++
 		launched++
 		if launched > 1 {
-			logEvent("info", "chat", fmt.Sprintf("%s 换号%s：%s", p.model, why, maskPhone(a.phone)), "")
+			verb := "换号"
+			if a.session == primary.session {
+				verb = "重试"
+			}
+			logEvent("info", "chat", fmt.Sprintf("%s %s%s：%s", p.model, verb, why, maskPhone(a.phone)), "")
 		}
 		goSafe("hedge-attempt", func() {
 			r := runAttempt(ctx, cancel, p.tmpl, p.payload, a, p.headerWait, p.peek, p.firstWait)
@@ -321,6 +345,7 @@ func raceChat(primary hedgeAcct, p hedgePlan, onLoser func(*attemptResult)) (win
 		timer = time.After(p.delay)
 	}
 	busyRetried := false
+	var busyAcct hedgeAcct
 	var busyTimer <-chan time.Time
 	var lastFail *attemptResult
 
@@ -340,6 +365,24 @@ func raceChat(primary hedgeAcct, p hedgePlan, onLoser func(*attemptResult)) (win
 			} else if onLoser != nil {
 				onLoser(r)
 			}
+			// Gateway overload ("模型服务当前繁忙") is shared by every account.
+			// Wait out the short backoff and retry ONCE on the same account; if
+			// it is still busy, hand the 429 back instead of spreading it
+			// across the pool.
+			if r.busy() {
+				if !busyRetried && inFlight == 0 {
+					busyRetried = true
+					busyAcct = r.acct
+					busyTimer = time.After(busyRetryDelay)
+					continue
+				}
+				if !busyRetried {
+					continue // let the other in-flight attempt settle first
+				}
+				winner = nil
+				failed = r
+				break
+			}
 			if !r.retryElsewhere() {
 				winner = nil
 				failed = r
@@ -350,12 +393,6 @@ func raceChat(primary hedgeAcct, p hedgePlan, onLoser func(*attemptResult)) (win
 					launch(a, "（"+truncate(r.failureText(), 60)+"）")
 					continue
 				}
-			}
-			// Nobody else can take it: a busy gateway still gets the one short
-			// retry on the same account it always had.
-			if r.busy() && !busyRetried && inFlight == 0 {
-				busyRetried = true
-				busyTimer = time.After(busyRetryDelay)
 			}
 			continue
 		case <-timer:
@@ -371,7 +408,7 @@ func raceChat(primary hedgeAcct, p hedgePlan, onLoser func(*attemptResult)) (win
 			continue
 		case <-busyTimer:
 			busyTimer = nil
-			launch(primary, "（繁忙重试）")
+			launch(busyAcct, "（繁忙重试）")
 			continue
 		}
 		break

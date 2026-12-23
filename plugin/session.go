@@ -22,6 +22,10 @@ const (
 	turnIDHeader      = "TurnId"
 	invokeOrigin      = "InvokeOrigin"
 	affinityHeader    = "x-session-affinity"
+	clientHeader      = "X-Loomy-Client"
+	kernelHeader      = "X-Loomy-Kernel"
+	clientValue       = "loomy-desktop/2.0.0"
+	kernelValue       = "pi/1.4.0"
 	sessionKeyMaxRead = 4096
 )
 
@@ -103,6 +107,8 @@ func setConversationHeaders(req *http.Request, incoming http.Header, payload []b
 		req.Header.Set(purposeHeader, purposeChat)
 	}
 	req.Header.Set(invokeOrigin, "user")
+	req.Header.Set(clientHeader, clientValue)
+	req.Header.Set(kernelHeader, kernelValue)
 	msg := "msg-" + uuidish()
 	req.Header.Set(msgIDHeader, msg)
 	req.Header.Set(turnIDHeader, msg)

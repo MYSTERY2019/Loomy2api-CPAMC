@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -97,20 +98,47 @@ func TestHedgeRacesSlowAccount(t *testing.T) {
 	}
 }
 
-func TestHedgeFailsOverBusyImmediately(t *testing.T) {
-	hedgeServer(t)
+// A cluster-wide busy answer ("模型服务当前繁忙") must not be spread to another
+// account: every account gets the same refusal, and re-sending a large prompt
+// only adds load to the saturated backend.
+func TestHedgeBusyDoesNotFailOverToOtherAccount(t *testing.T) {
+	_, hits := hedgeServer(t)
 	withCandidates(t, "fast")
-	start := time.Now()
+	old := busyRetryDelay
+	busyRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { busyRetryDelay = old })
 	win, fail := raceChat(hedgeAcct{session: "busy"}, plan(30*time.Second), nil)
-	if win == nil {
-		t.Fatalf("no winner: %+v", fail)
+	if win != nil {
+		win.release()
+		t.Fatal("a cluster-wide busy answer must not be answered by another account")
 	}
-	defer win.release()
-	if win.acct.session != "fast" {
-		t.Fatalf("winner %q", win.acct.session)
+	if fail == nil || fail.status != 503 {
+		t.Fatalf("want the busy 503 back, got %+v", fail)
 	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("failover waited for the hedge timer (%s)", d)
+	if _, ok := hits.Load("fast"); ok {
+		t.Fatal("busy answer was sent to another account")
+	}
+	n, _ := hits.Load("busy")
+	if got := *(n.(*int)); got != 2 {
+		t.Fatalf("busy account tried %d times, want 2 (initial + one backoff retry)", got)
+	}
+}
+
+func TestDefaultHedgeIsOff(t *testing.T) {
+	if defaultHedgeMax != 0 {
+		t.Fatalf("defaultHedgeMax = %d, want 0", defaultHedgeMax)
+	}
+	saved := currentConfig()
+	t.Cleanup(func() { cfgMu.Lock(); cfg = saved; cfgMu.Unlock() })
+
+	parseConfig([]byte(`{"config_yaml":""}`))
+	if c := currentConfig(); c.HedgeMax != 0 {
+		t.Fatalf("default config enables hedging: hedge-max=%d", c.HedgeMax)
+	}
+	env, _ := json.Marshal(map[string]any{"config_yaml": []byte("hedge-max: 1\nhedge-delay-seconds: 20\n")})
+	parseConfig(env)
+	if c := currentConfig(); c.HedgeMax != 1 || c.HedgeDelay != 20*time.Second {
+		t.Fatalf("opt-in config ignored: hedge-max=%d delay=%s", c.HedgeMax, c.HedgeDelay)
 	}
 }
 

@@ -223,8 +223,12 @@ func TestErrorClassification(t *testing.T) {
 	}
 	var env envelope
 	_ = json.Unmarshal(busyError(429, busy), &env)
-	if env.Error == nil || env.Error.HTTPStatus != 429 || env.Error.RetryAfterSeconds != 10 {
+	if env.Error == nil || env.Error.HTTPStatus != 429 || env.Error.RetryAfterSeconds != 60 {
 		t.Fatalf("busy envelope: %+v", env.Error)
+	}
+	unavailable := []byte(`{"error":{"message":"该模型服务暂时不可用，请切换其他模型试试","type":"no_provider_error","code":503}}`)
+	if !modelUnavailable(503, unavailable) || modelUnavailable(429, unavailable) || modelUnavailable(503, busy) {
+		t.Fatal("model unavailability detection")
 	}
 }
 
@@ -302,14 +306,14 @@ func TestExecuteRetriesBusyOnce(t *testing.T) {
 	}
 }
 
-func TestExecuteBusyTwiceGetsShortCooldown(t *testing.T) {
+func TestExecuteBusyTwiceGetsCooldown(t *testing.T) {
 	g := &mockGateway{chat: func(n int32, w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(429)
 		_, _ = w.Write([]byte(`{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error","code":429}}`))
 	}}
 	startMockGateway(t, g)
 	env := decodeEnv(t, handleExecute(execBody("mock-busy-session-2"), false))
-	if env.OK || env.Error.HTTPStatus != 429 || env.Error.RetryAfterSeconds != 10 {
+	if env.OK || env.Error.HTTPStatus != 429 || env.Error.RetryAfterSeconds != 60 {
 		t.Fatalf("got %+v", env.Error)
 	}
 	if g.chatHits.Load() != 2 {

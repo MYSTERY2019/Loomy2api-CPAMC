@@ -134,8 +134,10 @@ func doWithHeaderWait(client *http.Client, req *http.Request, cancel context.Can
 }
 
 // upstreamBusy recognises the gateway's own overload answer ("模型服务当前繁忙").
-// It is about the gateway, not the account, so it earns one short local retry
-// and only a short cooldown.
+// It is cluster-wide backpressure, not an account problem: measured on
+// 2026-12-23, a ~120k-token prompt got it on every account within 3-6s while
+// small prompts passed. It earns one backoff retry on the same account and
+// then a 60s cooldown (busyError), never a spread across credentials.
 func upstreamBusy(status int, msg []byte) bool {
 	if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
 		return false
@@ -145,7 +147,19 @@ func upstreamBusy(status int, msg []byte) bool {
 }
 
 // busyRetryDelay is the pause before retrying a busy answer; tests shorten it.
-var busyRetryDelay = 2 * time.Second
+// 5s lets a short admission peak pass without queuing behind it for a minute.
+var busyRetryDelay = 5 * time.Second
+
+// modelUnavailable recognises a model-level outage answer ("该模型服务暂时不可用",
+// no_provider_error). It fails the same way on every account, so switching
+// credentials cannot help and would only burn quota.
+func modelUnavailable(status int, msg []byte) bool {
+	if status != http.StatusServiceUnavailable {
+		return false
+	}
+	s := strings.ToLower(string(msg))
+	return strings.Contains(s, "no_provider_error") || strings.Contains(s, "暂时不可用") || strings.Contains(s, "no provider")
+}
 
 // isContextTooLong recognises a prompt the model cannot take. That is a property
 // of the request, so it must reach the caller as a 400: as a 429 or 502 CPA
